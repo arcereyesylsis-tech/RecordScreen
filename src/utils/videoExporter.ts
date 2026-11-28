@@ -16,8 +16,9 @@ async function getFFmpeg(onStatus?: (msg: string) => void): Promise<FFmpeg> {
   ffmpegLoadPromise = (async () => {
     onStatus?.('Cargando motor multimedia...');
     const instance = new FFmpeg();
-    const coreURL = await toBlobURL('/ffmpeg/ffmpeg-core.js', 'text/javascript');
-    const wasmURL = await toBlobURL('/ffmpeg/ffmpeg-core.wasm', 'application/wasm');
+    const base = document.baseURI;
+    const coreURL = await toBlobURL(new URL('ffmpeg/ffmpeg-core.js', base).href, 'text/javascript');
+    const wasmURL = await toBlobURL(new URL('ffmpeg/ffmpeg-core.wasm', base).href, 'application/wasm');
 
     await instance.load({
       coreURL,
