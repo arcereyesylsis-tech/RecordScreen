@@ -5,6 +5,22 @@ import type {ExportFormat, ExportQuality, ExportScale, RecordingItem} from '../t
 let ffmpegInstance: FFmpeg | null = null;
 let ffmpegLoadPromise: Promise<FFmpeg> | null = null;
 
+export function isFFmpegLoaded(): boolean {
+  return Boolean(ffmpegInstance && ffmpegInstance.loaded);
+}
+
+export function cancelActiveExport(): void {
+  if (ffmpegInstance) {
+    try {
+      ffmpegInstance.terminate();
+    } catch {
+      // ignore
+    }
+    ffmpegInstance = null;
+  }
+  ffmpegLoadPromise = null;
+}
+
 async function getFFmpeg(onStatus?: (msg: string) => void): Promise<FFmpeg> {
   if (ffmpegInstance && ffmpegInstance.loaded) {
     return ffmpegInstance;
@@ -14,12 +30,13 @@ async function getFFmpeg(onStatus?: (msg: string) => void): Promise<FFmpeg> {
   }
 
   ffmpegLoadPromise = (async () => {
-    onStatus?.('Cargando motor multimedia...');
+    onStatus?.('Descargando motor de conversión (~32 MB, solo la primera vez)...');
     const instance = new FFmpeg();
     const base = document.baseURI;
     const coreURL = await toBlobURL(new URL('ffmpeg/ffmpeg-core.js', base).href, 'text/javascript');
     const wasmURL = await toBlobURL(new URL('ffmpeg/ffmpeg-core.wasm', base).href, 'application/wasm');
 
+    onStatus?.('Inicializando codificador multimedia...');
     await instance.load({
       coreURL,
       wasmURL,
@@ -80,6 +97,80 @@ function getScaleFilter(scale: ExportScale): string {
   }
 }
 
+export function getNativeFormat(mimeType: string): ExportFormat {
+  return mimeType.toLowerCase().includes('mp4') ? 'mp4' : 'webm';
+}
+
+export function needsTranscoding(
+  recording: RecordingItem,
+  format: ExportFormat,
+  quality: ExportQuality,
+  scale: ExportScale
+): boolean {
+  const nativeFmt = getNativeFormat(recording.mimeType);
+  return !(scale === 'original' && quality === 'high' && format === nativeFmt);
+}
+
+function formatApproxRange(minSec: number, maxSec: number): string {
+  if (maxSec < 60) {
+    return `~${Math.max(1, Math.round(minSec))}–${Math.max(2, Math.round(maxSec))} segundos`;
+  }
+  const minM = Math.max(1, Math.round(minSec / 60));
+  const maxM = Math.max(minM, Math.ceil(maxSec / 60));
+  return minM === maxM ? `~${minM} min` : `~${minM}–${maxM} min`;
+}
+
+export function estimateConversionTime(
+  recording: RecordingItem,
+  format: ExportFormat,
+  quality: ExportQuality,
+  scale: ExportScale
+): {required: boolean; isRemuxOnly: boolean; text: string} {
+  if (!needsTranscoding(recording, format, quality, scale)) {
+    return {required: false, isRemuxOnly: false, text: 'Inmediata (0 s)'};
+  }
+
+  const engineStartup = isFFmpegLoaded() ? 0 : 6;
+  if (format === 'mkv' && scale === 'original') {
+    return {
+      required: true,
+      isRemuxOnly: true,
+      text: formatApproxRange(2 + engineStartup, 5 + engineStartup),
+    };
+  }
+
+  const durationSec = Math.max(2, recording.durationMs / 1000);
+  const pixels = recording.width * recording.height;
+  const resFactor =
+    scale === '480p'
+      ? 0.45
+      : scale === '720p'
+      ? 0.7
+      : pixels > 1920 * 1080
+      ? 1.5
+      : pixels >= 1280 * 720
+      ? 1.0
+      : 0.7;
+
+  const codecSpeed =
+    format === 'gif'
+      ? [0.7, 1.3]
+      : format === 'webm'
+      ? [1.5, 2.8]
+      : [2.0, 3.6]; // mp4 / mov libx264 in single-thread WASM
+
+  const qualityFactor = quality === 'compact' ? 0.75 : quality === 'medium' ? 0.9 : 1.0;
+
+  const minSec = durationSec * codecSpeed[0] * resFactor * qualityFactor + engineStartup;
+  const maxSec = durationSec * codecSpeed[1] * resFactor * qualityFactor + engineStartup + 3;
+
+  return {
+    required: true,
+    isRemuxOnly: false,
+    text: formatApproxRange(minSec, maxSec),
+  };
+}
+
 export async function exportRecording(
   recording: RecordingItem,
   options: ExportOptions
@@ -93,11 +184,7 @@ export async function exportRecording(
   const isNativeWebm = recording.mimeType.includes('webm');
   const isNativeMp4 = recording.mimeType.includes('mp4');
 
-  if (
-    scale === 'original' &&
-    quality === 'high' &&
-    ((format === 'webm' && isNativeWebm) || (format === 'mp4' && isNativeMp4))
-  ) {
+  if (!needsTranscoding(recording, format, quality, scale)) {
     onStatus?.('Preparando archivo original...');
     onProgress?.(100);
     const url = URL.createObjectURL(recording.blob);
