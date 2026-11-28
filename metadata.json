@@ -1,0 +1,6 @@
+{
+  "name": "Estudio Captura",
+  "description": "Estudio profesional de grabación de pantalla, ventana o área personalizada con cámara en máscara configurable, audio del equipo, micrófono y exportación multiformato.",
+  "requestFramePermissions": ["camera", "microphone", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
