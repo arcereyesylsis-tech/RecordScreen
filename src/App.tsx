@@ -5,6 +5,7 @@ import {ShortcutsModal} from './components/ShortcutsModal';
 import {StudioStage} from './components/StudioStage';
 import {type ActiveTab, TopBar} from './components/TopBar';
 import {useMediaDevices} from './hooks/useMediaDevices';
+import {useSpeechSubtitles} from './hooks/useSpeechSubtitles';
 import type {
   AudioConfig,
   CameraOverlayConfig,
@@ -14,8 +15,11 @@ import type {
   OutputConfig,
   RecordingItem,
   RecordingState,
+  SubtitleCue,
+  SubtitleStyleConfig,
 } from './types/studio';
 import {generateRegularPolygonVertices} from './utils/maskPaths';
+import {DEFAULT_SUBTITLE_STYLE} from './utils/subtitleRenderer';
 
 function getSupportedRecorderMimeType(hasAudio: boolean): string {
   const candidates = hasAudio
@@ -116,6 +120,32 @@ export default function App() {
   const [recordings, setRecordings] = useState<RecordingItem[]>([]);
   const [selectedRecordingId, setSelectedRecordingId] = useState<string | null>(null);
   const [canvasAspect, setCanvasAspect] = useState<number>(16 / 9);
+  const [subtitleConfig, setSubtitleConfig] = useState<SubtitleStyleConfig>(DEFAULT_SUBTITLE_STYLE);
+
+  const getCurrentElapsedMs = useCallback(() => {
+    return (
+      accumulatedMsRef.current +
+      (segmentStartRef.current !== null ? Date.now() - segmentStartRef.current : 0)
+    );
+  }, []);
+
+  const {
+    isSupported: speechSupported,
+    isListening: isDictating,
+    interimText: interimTranscript,
+    speechError,
+    cues: liveCues,
+    testListening,
+    setTestListening,
+    resetCues,
+    flushInterimOnStop,
+  } = useSpeechSubtitles({
+    enabled: subtitleConfig.enabled,
+    language: subtitleConfig.language,
+    micEnabled: audioConfig.micEnabled,
+    recordingState,
+    getElapsedMs: getCurrentElapsedMs,
+  });
 
   // Sync default deviceIds once enumerated
   useEffect(() => {
@@ -151,6 +181,10 @@ export default function App() {
 
   const handleChangeOutput = useCallback((patch: Partial<OutputConfig>) => {
     setOutputConfig((prev) => ({...prev, ...patch}));
+  }, []);
+
+  const handleChangeSubtitleConfig = useCallback((patch: Partial<SubtitleStyleConfig>) => {
+    setSubtitleConfig((prev) => ({...prev, ...patch}));
   }, []);
 
   const handleRequestScreen = useCallback(
@@ -218,13 +252,15 @@ export default function App() {
     if (!canvas) return;
 
     setIsEditingCrop(false);
+    resetCues();
     const videoStream = canvas.captureStream(outputConfig.fps);
     const audioTracks = getMixedAudioTracks();
+    const hasAudio = audioTracks.length > 0;
     const combinedTracks = [...videoStream.getVideoTracks(), ...audioTracks];
     const combinedStream = new MediaStream(combinedTracks);
     compositeStreamRef.current = combinedStream;
 
-    const mimeType = getSupportedRecorderMimeType(audioTracks.length > 0);
+    const mimeType = getSupportedRecorderMimeType(hasAudio);
     const recorder = new MediaRecorder(combinedStream, {
       ...(mimeType ? {mimeType} : {}),
       videoBitsPerSecond: outputConfig.resolution === '720p' ? 4_500_000 : 8_000_000,
@@ -237,6 +273,7 @@ export default function App() {
 
     const captureWidth = canvas.width;
     const captureHeight = canvas.height;
+    const styleSnapshot: SubtitleStyleConfig = {...subtitleConfig};
 
     recorder.ondataavailable = (event) => {
       if (event.data && event.data.size > 0) {
@@ -249,6 +286,7 @@ export default function App() {
         accumulatedMsRef.current +
         (segmentStartRef.current !== null ? Date.now() - segmentStartRef.current : 0);
 
+      const finalSubtitles = flushInterimOnStop(finalDuration);
       const finalMime = recorder.mimeType || mimeType || 'video/webm';
       const blob = new Blob(chunksRef.current, {type: finalMime});
       const url = URL.createObjectURL(blob);
@@ -265,8 +303,11 @@ export default function App() {
           durationMs: finalDuration,
           width: captureWidth,
           height: captureHeight,
+          hasAudio,
           createdAt: Date.now(),
           sizeBytes: blob.size,
+          subtitles: finalSubtitles,
+          subtitleStyle: styleSnapshot,
           exportedCache: {},
         };
         return [item, ...prev];
@@ -285,7 +326,14 @@ export default function App() {
     mediaRecorderRef.current = recorder;
     recorder.start(400);
     setRecordingState('recording');
-  }, [getMixedAudioTracks, outputConfig.fps, outputConfig.resolution]);
+  }, [
+    getMixedAudioTracks,
+    outputConfig.fps,
+    outputConfig.resolution,
+    resetCues,
+    flushInterimOnStop,
+    subtitleConfig,
+  ]);
 
   const startedWithScreenRef = useRef(false);
 
@@ -430,6 +478,49 @@ export default function App() {
     []
   );
 
+  const handleUpdateSubtitles = useCallback((id: string, cues: SubtitleCue[]) => {
+    setRecordings((prev) =>
+      prev.map((r) => {
+        if (r.id !== id) return r;
+        Object.entries(r.exportedCache).forEach(([key, val]) => {
+          if (key.includes('subs=1') && val?.url) {
+            URL.revokeObjectURL(val.url);
+          }
+        });
+        const keptCache: Partial<Record<string, ExportedVariant>> = {};
+        Object.entries(r.exportedCache).forEach(([key, val]) => {
+          if (!key.includes('subs=1') && val) keptCache[key] = val;
+        });
+        return {...r, subtitles: cues, exportedCache: keptCache};
+      })
+    );
+  }, []);
+
+  const handleUpdateSubtitleStyle = useCallback(
+    (id: string, patch: Partial<SubtitleStyleConfig>) => {
+      setRecordings((prev) =>
+        prev.map((r) => {
+          if (r.id !== id) return r;
+          Object.entries(r.exportedCache).forEach(([key, val]) => {
+            if (key.includes('subs=1') && val?.url) {
+              URL.revokeObjectURL(val.url);
+            }
+          });
+          const keptCache: Partial<Record<string, ExportedVariant>> = {};
+          Object.entries(r.exportedCache).forEach(([key, val]) => {
+            if (!key.includes('subs=1') && val) keptCache[key] = val;
+          });
+          return {
+            ...r,
+            subtitleStyle: {...r.subtitleStyle, ...patch},
+            exportedCache: keptCache,
+          };
+        })
+      );
+    },
+    []
+  );
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0B0D12] text-[#F3F4F6] overflow-hidden">
       <TopBar
@@ -477,6 +568,14 @@ export default function App() {
             onChangeOutput={handleChangeOutput}
             recordingState={recordingState}
             canvasAspect={canvasAspect}
+            subtitleConfig={subtitleConfig}
+            onChangeSubtitleConfig={handleChangeSubtitleConfig}
+            speechSupported={speechSupported}
+            isDictating={isDictating}
+            interimTranscript={interimTranscript}
+            speechError={speechError}
+            testDictation={testListening}
+            onToggleTestDictation={() => setTestListening((v) => !v)}
           />
 
           <StudioStage
@@ -508,6 +607,12 @@ export default function App() {
             mediaError={mediaError}
             onDismissError={() => setMediaError(null)}
             onCanvasAspectChange={setCanvasAspect}
+            subtitleConfig={subtitleConfig}
+            onChangeSubtitleConfig={handleChangeSubtitleConfig}
+            interimTranscript={interimTranscript}
+            lastCueText={liveCues[liveCues.length - 1]?.text || ''}
+            isDictating={isDictating}
+            subtitleCount={liveCues.length}
           />
         </div>
       ) : (
@@ -517,6 +622,8 @@ export default function App() {
           onSelectRecording={setSelectedRecordingId}
           onDeleteRecording={handleDeleteRecording}
           onRenameRecording={handleRenameRecording}
+          onUpdateSubtitles={handleUpdateSubtitles}
+          onUpdateSubtitleStyle={handleUpdateSubtitleStyle}
           onSaveExportedVariant={handleSaveExportedVariant}
           onBackToStudio={() => setActiveTab('studio')}
         />

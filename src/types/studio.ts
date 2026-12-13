@@ -78,6 +78,72 @@ export interface ExportedVariant {
   filename: string;
 }
 
+export type SubtitlePositionPreset = 'bottom' | 'middle' | 'top' | 'custom';
+export type SubtitleFillMode = 'solid' | 'gradient';
+export type SubtitleBackgroundMode = 'none' | 'box' | 'pill' | 'word-highlight';
+export type SubtitleAnimation =
+  | 'none'
+  | 'fade'
+  | 'pop'
+  | 'slide-up'
+  | 'typewriter'
+  | 'karaoke'
+  | 'blur-in';
+
+export interface SubtitleStyleConfig {
+  enabled: boolean;
+  language: string;
+  showLivePreview: boolean;
+  positionPreset: SubtitlePositionPreset;
+  /** Normalized 0..1 anchor X */
+  posX: number;
+  /** Normalized 0..1 anchor Y */
+  posY: number;
+  /** Percentage of frame width (40..95) */
+  maxWidthPct: number;
+  textAlign: 'left' | 'center' | 'right';
+  fontFamily: string;
+  /** Font size in px relative to 1080p height */
+  fontSize: number;
+  fontWeight: '400' | '600' | '700' | '800' | '900';
+  italic: boolean;
+  uppercase: boolean;
+  letterSpacing: number;
+  lineHeight: number;
+  fillMode: SubtitleFillMode;
+  textColor: string;
+  gradientColor1: string;
+  gradientColor2: string;
+  gradientAngle: number;
+  outlineEnabled: boolean;
+  outlineColor: string;
+  outlineWidth: number;
+  shadowEnabled: boolean;
+  shadowColor: string;
+  shadowBlur: number;
+  shadowOffsetX: number;
+  shadowOffsetY: number;
+  effect3dEnabled: boolean;
+  effect3dDepth: number;
+  effect3dColor: string;
+  effect3dAngle: number;
+  backgroundMode: SubtitleBackgroundMode;
+  backgroundColor: string;
+  backgroundOpacity: number;
+  backgroundPadding: number;
+  backgroundRadius: number;
+  highlightColor: string;
+  animation: SubtitleAnimation;
+  animationSpeed: number;
+}
+
+export interface SubtitleCue {
+  id: string;
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
 export interface RecordingItem {
   id: string;
   name: string;
@@ -87,7 +153,10 @@ export interface RecordingItem {
   durationMs: number;
   width: number;
   height: number;
+  hasAudio: boolean;
   createdAt: number;
   sizeBytes: number;
+  subtitles: SubtitleCue[];
+  subtitleStyle: SubtitleStyleConfig;
   exportedCache: Partial<Record<string, ExportedVariant>>;
 }

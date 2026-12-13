@@ -17,9 +17,11 @@ import type {
   CropRect,
   OutputConfig,
   RecordingState,
+  SubtitleStyleConfig,
 } from '../types/studio';
 import {formatDuration} from '../utils/formatters';
 import {getMaskSvgPath, traceCameraMaskPath} from '../utils/maskPaths';
+import {renderSubtitleTextToCanvas} from '../utils/subtitleRenderer';
 
 interface StudioStageProps {
   screenStream: MediaStream | null;
@@ -50,6 +52,12 @@ interface StudioStageProps {
   mediaError: string | null;
   onDismissError: () => void;
   onCanvasAspectChange?: (aspect: number) => void;
+  subtitleConfig: SubtitleStyleConfig;
+  onChangeSubtitleConfig: (patch: Partial<SubtitleStyleConfig>) => void;
+  interimTranscript: string;
+  lastCueText: string;
+  isDictating: boolean;
+  subtitleCount: number;
 }
 
 type DragMode =
@@ -70,7 +78,8 @@ type DragMode =
       startClientX: number;
       startClientY: number;
       orig: CropRect;
-    };
+    }
+  | {type: 'sub-move'; startClientX: number; startClientY: number; origX: number; origY: number};
 
 export const StudioStage: React.FC<StudioStageProps> = ({
   screenStream,
@@ -101,9 +110,16 @@ export const StudioStage: React.FC<StudioStageProps> = ({
   mediaError,
   onDismissError,
   onCanvasAspectChange,
+  subtitleConfig,
+  onChangeSubtitleConfig,
+  interimTranscript,
+  lastCueText,
+  isDictating,
+  subtitleCount,
 }) => {
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
   const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
+  const subtitlePreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const [viewportSize, setViewportSize] = useState<{width: number; height: number}>({
@@ -116,6 +132,15 @@ export const StudioStage: React.FC<StudioStageProps> = ({
   });
   const [dragMode, setDragMode] = useState<DragMode | null>(null);
   const [camHovered, setCamHovered] = useState(false);
+  const previewStartTimeRef = useRef<number>(performance.now());
+  const activePreviewText =
+    interimTranscript.trim() ||
+    lastCueText.trim() ||
+    (recordingState === 'idle' ? 'Vista previa de subtítulos en vivo' : '');
+
+  useEffect(() => {
+    previewStartTimeRef.current = performance.now();
+  }, [activePreviewText, subtitleConfig.animation, subtitleConfig.animationSpeed]);
 
   // Measure available stage area for 1:1 exact aspect-fitted canvas box
   useEffect(() => {
@@ -460,6 +485,12 @@ export const StudioStage: React.FC<StudioStageProps> = ({
           width: Number(Math.min(1 - x, width).toFixed(4)),
           height: Number(Math.min(1 - y, height).toFixed(4)),
         });
+      } else if (dragMode.type === 'sub-move') {
+        onChangeSubtitleConfig({
+          positionPreset: 'custom',
+          posX: Number(Math.max(0.1, Math.min(0.9, dragMode.origX + dx)).toFixed(3)),
+          posY: Number(Math.max(0.08, Math.min(0.92, dragMode.origY + dy)).toFixed(3)),
+        });
       }
     };
 
@@ -473,7 +504,77 @@ export const StudioStage: React.FC<StudioStageProps> = ({
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
     };
-  }, [dragMode, cameraConfig.widthRatio, canvasDims, cropAspectRatio, onChangeCamera, onChangeCropRect]);
+  }, [
+    dragMode,
+    cameraConfig.widthRatio,
+    canvasDims,
+    cropAspectRatio,
+    onChangeCamera,
+    onChangeCropRect,
+    onChangeSubtitleConfig,
+  ]);
+
+  // Animate non-destructive subtitle preview overlay canvas
+  useEffect(() => {
+    const subCanvas = subtitlePreviewCanvasRef.current;
+    if (!subCanvas) return;
+    const ctx = subCanvas.getContext('2d');
+    if (!ctx) return;
+
+    const showOverlay =
+      subtitleConfig.enabled &&
+      subtitleConfig.showLivePreview &&
+      !isEditingCrop &&
+      Boolean(activePreviewText) &&
+      (Boolean(screenStream) || Boolean(cameraStream));
+
+    if (!showOverlay) {
+      ctx.clearRect(0, 0, subCanvas.width, subCanvas.height);
+      return;
+    }
+
+    let rafId = 0;
+    const drawSubPreview = () => {
+      if (subCanvas.width !== canvasDims.width || subCanvas.height !== canvasDims.height) {
+        subCanvas.width = canvasDims.width;
+        subCanvas.height = canvasDims.height;
+      }
+      ctx.clearRect(0, 0, subCanvas.width, subCanvas.height);
+      const elapsed = performance.now() - previewStartTimeRef.current;
+      const cycleDuration = 2800;
+      const progress =
+        recordingState === 'idle' && !interimTranscript
+          ? (elapsed % cycleDuration) / cycleDuration
+          : Math.min(0.98, Math.max(0.25, elapsed / 1800));
+      const animElapsed =
+        recordingState === 'idle' && !interimTranscript
+          ? elapsed % cycleDuration
+          : elapsed;
+
+      renderSubtitleTextToCanvas(
+        ctx,
+        activePreviewText,
+        subtitleConfig,
+        subCanvas.width,
+        subCanvas.height,
+        progress,
+        animElapsed
+      );
+      rafId = requestAnimationFrame(drawSubPreview);
+    };
+
+    rafId = requestAnimationFrame(drawSubPreview);
+    return () => cancelAnimationFrame(rafId);
+  }, [
+    subtitleConfig,
+    isEditingCrop,
+    activePreviewText,
+    screenStream,
+    cameraStream,
+    canvasDims,
+    recordingState,
+    interimTranscript,
+  ]);
 
   const camHeightPct =
     cameraConfig.widthRatio * (canvasDims.width / canvasDims.height) * 100;
@@ -543,6 +644,36 @@ export const StudioStage: React.FC<StudioStageProps> = ({
               }}
             >
               <canvas ref={canvasRef} className="w-full h-full block" />
+              <canvas
+                ref={subtitlePreviewCanvasRef}
+                className="absolute inset-0 w-full h-full pointer-events-none"
+              />
+              {subtitleConfig.enabled &&
+                subtitleConfig.showLivePreview &&
+                subtitleConfig.positionPreset === 'custom' &&
+                !isEditingCrop &&
+                (Boolean(screenStream) || Boolean(cameraStream)) && (
+                  <div
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      setDragMode({
+                        type: 'sub-move',
+                        startClientX: e.clientX,
+                        startClientY: e.clientY,
+                        origX: subtitleConfig.posX,
+                        origY: subtitleConfig.posY,
+                      });
+                    }}
+                    style={{
+                      left: `${subtitleConfig.posX * 100}%`,
+                      top: `${subtitleConfig.posY * 100}%`,
+                    }}
+                    title="Arrastra para mover la posición de los subtítulos"
+                    className="absolute -translate-x-1/2 -translate-y-1/2 px-3 py-1 rounded border border-dashed border-rose-400/70 bg-rose-500/10 text-[10px] font-medium text-rose-200 cursor-grab active:cursor-grabbing select-none touch-none"
+                  >
+                    Mover subtítulos
+                  </div>
+                )}
 
             {/* Empty / Standby prompt overlay when no screen is shared yet */}
             {!screenStream && (
@@ -900,6 +1031,11 @@ export const StudioStage: React.FC<StudioStageProps> = ({
                 cameraConfig.enabled && cameraStream ? 'Cámara' : null,
                 systemAudioEnabled && hasSystemAudioTrack ? 'Audio equipo' : null,
                 micEnabled ? 'Micrófono' : null,
+                subtitleConfig.enabled
+                  ? isDictating
+                    ? `Dictando (${subtitleCount})`
+                    : 'Subtítulos'
+                  : null,
               ]
                 .filter(Boolean)
                 .join(' / ') || 'Solo vídeo'}

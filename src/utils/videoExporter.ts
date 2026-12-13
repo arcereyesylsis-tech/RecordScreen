@@ -1,6 +1,7 @@
 import {FFmpeg} from '@ffmpeg/ffmpeg';
 import {fetchFile, toBlobURL} from '@ffmpeg/util';
 import type {ExportFormat, ExportQuality, ExportScale, RecordingItem} from '../types/studio';
+import {renderSubtitleAtTime} from './subtitleRenderer';
 
 let ffmpegInstance: FFmpeg | null = null;
 let ffmpegLoadPromise: Promise<FFmpeg> | null = null;
@@ -55,6 +56,8 @@ export interface ExportOptions {
   format: ExportFormat;
   quality: ExportQuality;
   scale: ExportScale;
+  includeSubtitles?: boolean;
+  signal?: AbortSignal;
   onProgress?: (percent: number) => void;
   onStatus?: (status: string) => void;
 }
@@ -105,8 +108,12 @@ export function needsTranscoding(
   recording: RecordingItem,
   format: ExportFormat,
   quality: ExportQuality,
-  scale: ExportScale
+  scale: ExportScale,
+  includeSubtitles = false
 ): boolean {
+  if (includeSubtitles && recording.subtitles.length > 0) {
+    return true;
+  }
   const nativeFmt = getNativeFormat(recording.mimeType);
   return !(scale === 'original' && quality === 'high' && format === nativeFmt);
 }
@@ -124,22 +131,43 @@ export function estimateConversionTime(
   recording: RecordingItem,
   format: ExportFormat,
   quality: ExportQuality,
-  scale: ExportScale
-): {required: boolean; isRemuxOnly: boolean; text: string} {
-  if (!needsTranscoding(recording, format, quality, scale)) {
-    return {required: false, isRemuxOnly: false, text: 'Inmediata (0 s)'};
+  scale: ExportScale,
+  includeSubtitles = false
+): {required: boolean; isRemuxOnly: boolean; hasSubtitlesBurn: boolean; text: string} {
+  const hasSubs = includeSubtitles && recording.subtitles.length > 0;
+  if (!needsTranscoding(recording, format, quality, scale, hasSubs)) {
+    return {required: false, isRemuxOnly: false, hasSubtitlesBurn: false, text: 'Inmediata (0 s)'};
+  }
+
+  const durationSec = Math.max(2, recording.durationMs / 1000);
+  const nativeFmt = getNativeFormat(recording.mimeType);
+  const burnedMime = hasSubs ? getPreferredBurnMimeType(recording.hasAudio) : '';
+  const intermediateFmt: ExportFormat = hasSubs ? getNativeFormat(burnedMime || 'video/webm') : nativeFmt;
+  const needsFfmpeg =
+    !(scale === 'original' && quality === 'high' && format === intermediateFmt);
+
+  const burnMin = hasSubs ? durationSec : 0;
+  const burnMax = hasSubs ? durationSec + 2 : 0;
+
+  if (!needsFfmpeg && hasSubs) {
+    return {
+      required: true,
+      isRemuxOnly: false,
+      hasSubtitlesBurn: true,
+      text: formatApproxRange(burnMin, burnMax),
+    };
   }
 
   const engineStartup = isFFmpegLoaded() ? 0 : 6;
   if (format === 'mkv' && scale === 'original') {
     return {
       required: true,
-      isRemuxOnly: true,
-      text: formatApproxRange(2 + engineStartup, 5 + engineStartup),
+      isRemuxOnly: !hasSubs,
+      hasSubtitlesBurn: hasSubs,
+      text: formatApproxRange(burnMin + 2 + engineStartup, burnMax + 5 + engineStartup),
     };
   }
 
-  const durationSec = Math.max(2, recording.durationMs / 1000);
   const pixels = recording.width * recording.height;
   const resFactor =
     scale === '480p'
@@ -161,30 +189,251 @@ export function estimateConversionTime(
 
   const qualityFactor = quality === 'compact' ? 0.75 : quality === 'medium' ? 0.9 : 1.0;
 
-  const minSec = durationSec * codecSpeed[0] * resFactor * qualityFactor + engineStartup;
-  const maxSec = durationSec * codecSpeed[1] * resFactor * qualityFactor + engineStartup + 3;
+  const minSec = burnMin + durationSec * codecSpeed[0] * resFactor * qualityFactor + engineStartup;
+  const maxSec = burnMax + durationSec * codecSpeed[1] * resFactor * qualityFactor + engineStartup + 3;
 
   return {
     required: true,
     isRemuxOnly: false,
+    hasSubtitlesBurn: hasSubs,
     text: formatApproxRange(minSec, maxSec),
   };
+}
+
+function getPreferredBurnMimeType(hasAudio: boolean): string {
+  const candidates = hasAudio
+    ? ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+    : ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+  for (const m of candidates) {
+    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)) return m;
+  }
+  return '';
+}
+
+async function burnSubtitlesIntoVideo(
+  recording: RecordingItem,
+  progressStart: number,
+  progressEnd: number,
+  onProgress?: (percent: number) => void,
+  onStatus?: (status: string) => void,
+  signal?: AbortSignal
+): Promise<{blob: Blob; mimeType: string}> {
+  if (signal?.aborted) {
+    throw new DOMException('Exportación cancelada', 'AbortError');
+  }
+
+  onStatus?.('Cargando fuentes e incrustando subtítulos...');
+  try {
+    await document.fonts.ready;
+  } catch {
+    // ignore font ready timeout
+  }
+
+  const video = document.createElement('video');
+  video.src = recording.url;
+  video.playsInline = true;
+  video.preload = 'auto';
+  video.crossOrigin = 'anonymous';
+
+  await new Promise<void>((resolve, reject) => {
+    const onLoaded = () => {
+      cleanup();
+      resolve();
+    };
+    const onErr = () => {
+      cleanup();
+      reject(new Error('No se pudo leer el vídeo para incrustar los subtítulos.'));
+    };
+    const cleanup = () => {
+      video.removeEventListener('loadedmetadata', onLoaded);
+      video.removeEventListener('error', onErr);
+    };
+    video.addEventListener('loadedmetadata', onLoaded);
+    video.addEventListener('error', onErr);
+  });
+
+  const width = Math.max(2, Math.round((video.videoWidth || recording.width) / 2) * 2);
+  const height = Math.max(2, Math.round((video.videoHeight || recording.height) / 2) * 2);
+  const durationSec = Number.isFinite(video.duration) && video.duration > 0
+    ? video.duration
+    : Math.max(1, recording.durationMs / 1000);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('No se pudo inicializar el lienzo de exportación.');
+  }
+
+  let audioCtx: AudioContext | null = null;
+  let audioTracks: MediaStreamTrack[] = [];
+  if (recording.hasAudio) {
+    const Ctx =
+      window.AudioContext ||
+      (window as unknown as {webkitAudioContext: typeof AudioContext}).webkitAudioContext;
+    audioCtx = new Ctx();
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume().catch(() => {});
+    }
+    const source = audioCtx.createMediaElementSource(video);
+    const dest = audioCtx.createMediaStreamDestination();
+    source.connect(dest);
+    audioTracks = dest.stream.getAudioTracks();
+  }
+
+  const canvasStream = canvas.captureStream(30);
+  const combinedStream = new MediaStream([
+    ...canvasStream.getVideoTracks(),
+    ...audioTracks,
+  ]);
+
+  const mimeType = getPreferredBurnMimeType(audioTracks.length > 0);
+  const recorder = new MediaRecorder(combinedStream, {
+    ...(mimeType ? {mimeType} : {}),
+    videoBitsPerSecond: 8_000_000,
+  });
+
+  const chunks: Blob[] = [];
+  recorder.ondataavailable = (e) => {
+    if (e.data && e.data.size > 0) chunks.push(e.data);
+  };
+
+  let rafId = 0;
+  let worker: Worker | null = null;
+  let finished = false;
+
+  const drawCurrent = () => {
+    if (video.readyState >= 2) {
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(video, 0, 0, width, height);
+      renderSubtitleAtTime(
+        ctx,
+        recording.subtitles,
+        recording.subtitleStyle,
+        video.currentTime * 1000,
+        width,
+        height
+      );
+      const ratio = Math.max(0, Math.min(1, video.currentTime / durationSec));
+      const pct = Math.round(progressStart + ratio * (progressEnd - progressStart));
+      onProgress?.(pct);
+    }
+  };
+
+  return await new Promise<{blob: Blob; mimeType: string}>((resolve, reject) => {
+    const cleanup = () => {
+      finished = true;
+      cancelAnimationFrame(rafId);
+      if (worker) {
+        worker.postMessage('stop');
+        worker.terminate();
+        worker = null;
+      }
+      combinedStream.getTracks().forEach((t) => t.stop());
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      audioCtx?.close().catch(() => {});
+      signal?.removeEventListener('abort', handleAbort);
+    };
+
+    const handleAbort = () => {
+      if (finished) return;
+      try {
+        if (recorder.state !== 'inactive') recorder.stop();
+      } catch {
+        // ignore
+      }
+      cleanup();
+      reject(new DOMException('Exportación cancelada', 'AbortError'));
+    };
+
+    signal?.addEventListener('abort', handleAbort);
+
+    recorder.onstop = () => {
+      if (signal?.aborted) return;
+      const finalMime = recorder.mimeType || mimeType || 'video/webm';
+      const outBlob = new Blob(chunks, {type: finalMime});
+      cleanup();
+      resolve({blob: outBlob, mimeType: finalMime});
+    };
+
+    recorder.onerror = () => {
+      cleanup();
+      reject(new Error('Error durante el renderizado de subtítulos.'));
+    };
+
+    video.onended = () => {
+      drawCurrent();
+      setTimeout(() => {
+        if (recorder.state !== 'inactive') recorder.stop();
+      }, 150);
+    };
+
+    const loop = () => {
+      if (finished || video.ended) return;
+      drawCurrent();
+      rafId = requestAnimationFrame(loop);
+    };
+
+    const workerBlob = new Blob(
+      [
+        `let id = setInterval(() => postMessage('tick'), 33); self.onmessage = (e) => { if (e.data === 'stop') clearInterval(id); };`,
+      ],
+      {type: 'application/javascript'}
+    );
+    const workerUrl = URL.createObjectURL(workerBlob);
+    worker = new Worker(workerUrl);
+    worker.onmessage = () => {
+      if (!finished && document.hidden) drawCurrent();
+    };
+    URL.revokeObjectURL(workerUrl);
+
+    video.currentTime = 0;
+    drawCurrent();
+    recorder.start(300);
+    video
+      .play()
+      .then(() => {
+        rafId = requestAnimationFrame(loop);
+      })
+      .catch((err) => {
+        cleanup();
+        reject(err instanceof Error ? err : new Error('No se pudo reproducir el vídeo para exportar.'));
+      });
+  });
 }
 
 export async function exportRecording(
   recording: RecordingItem,
   options: ExportOptions
 ): Promise<ExportResult> {
-  const {format, quality, scale, onProgress, onStatus} = options;
+  const {
+    format,
+    quality,
+    scale,
+    includeSubtitles = false,
+    signal,
+    onProgress,
+    onStatus,
+  } = options;
   const baseName = sanitizeBaseName(recording.name);
   const filename = `${baseName}.${format}`;
   const mimeType = MIME_MAP[format];
 
-  // Fast-path native download when recorded format matches target & original scale
-  const isNativeWebm = recording.mimeType.includes('webm');
-  const isNativeMp4 = recording.mimeType.includes('mp4');
+  const shouldBurnSubs = includeSubtitles && recording.subtitles.length > 0;
+  const nativeFmt = getNativeFormat(recording.mimeType);
+  const predictedBurnFmt: ExportFormat = shouldBurnSubs
+    ? getNativeFormat(getPreferredBurnMimeType(recording.hasAudio) || 'video/webm')
+    : nativeFmt;
+  const predictedNeedsFfmpeg = !(
+    scale === 'original' &&
+    quality === 'high' &&
+    format === predictedBurnFmt
+  );
 
-  if (!needsTranscoding(recording, format, quality, scale)) {
+  if (!shouldBurnSubs && !predictedNeedsFfmpeg) {
     onStatus?.('Preparando archivo original...');
     onProgress?.(100);
     const url = URL.createObjectURL(recording.blob);
@@ -196,22 +445,67 @@ export async function exportRecording(
     };
   }
 
+  let sourceBlob = recording.blob;
+  let sourceMime = recording.mimeType;
+
+  if (shouldBurnSubs) {
+    const burnMaxProgress = predictedNeedsFfmpeg ? 55 : 99;
+    const burned = await burnSubtitlesIntoVideo(
+      recording,
+      2,
+      burnMaxProgress,
+      onProgress,
+      onStatus,
+      signal
+    );
+    sourceBlob = burned.blob;
+    sourceMime = burned.mimeType;
+
+    const actualBurnFmt = getNativeFormat(sourceMime);
+    const stillNeedsFfmpeg = !(
+      scale === 'original' &&
+      quality === 'high' &&
+      format === actualBurnFmt
+    );
+
+    if (!stillNeedsFfmpeg) {
+      onStatus?.('Finalizando archivo con subtítulos...');
+      onProgress?.(100);
+      const url = URL.createObjectURL(sourceBlob);
+      return {
+        blob: sourceBlob,
+        url,
+        filename,
+        mimeType: sourceMime,
+      };
+    }
+  }
+
+  if (signal?.aborted) {
+    throw new DOMException('Exportación cancelada', 'AbortError');
+  }
+
+  const isSourceMp4 = sourceMime.includes('mp4');
+  const isSourceWebm = sourceMime.includes('webm');
+  const ffmpegBaseProgress = shouldBurnSubs ? 55 : 4;
+
   const ffmpeg = await getFFmpeg(onStatus);
-  const inputExt = isNativeMp4 ? 'mp4' : 'webm';
+  const inputExt = isSourceMp4 ? 'mp4' : 'webm';
   const inputName = `input_${recording.id}.${inputExt}`;
   const outputName = `output_${recording.id}.${format}`;
 
   const progressHandler = ({progress}: {progress: number}) => {
-    const pct = Math.max(0, Math.min(99, Math.round(progress * 100)));
+    const scaled = ffmpegBaseProgress + progress * (99 - ffmpegBaseProgress);
+    const pct = Math.max(ffmpegBaseProgress, Math.min(99, Math.round(scaled)));
     onProgress?.(pct);
   };
 
   ffmpeg.on('progress', progressHandler);
 
   try {
-    onStatus?.('Leyendo pista grabada...');
-    onProgress?.(4);
-    await ffmpeg.writeFile(inputName, await fetchFile(recording.blob));
+    onStatus?.('Preparando pista para conversión...');
+    onProgress?.(ffmpegBaseProgress);
+    await ffmpeg.writeFile(inputName, await fetchFile(sourceBlob));
 
     onStatus?.(`Codificando en formato ${format.toUpperCase()}...`);
     const scaleFilter = getScaleFilter(scale);
@@ -265,7 +559,7 @@ export async function exportRecording(
         outputName,
       ];
     } else if (format === 'webm') {
-      if (isNativeWebm && scale === 'original' && quality === 'high') {
+      if (isSourceWebm && scale === 'original' && quality === 'high') {
         args = ['-i', inputName, '-c', 'copy', outputName];
       } else {
         args = [
