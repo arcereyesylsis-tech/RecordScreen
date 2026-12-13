@@ -101,6 +101,8 @@ export interface SubtitleStyleConfig {
   posY: number;
   /** Percentage of frame width (40..95) */
   maxWidthPct: number;
+  /** Maximum visible subtitle rows at once (default 2) */
+  maxLines: number;
   textAlign: 'left' | 'center' | 'right';
   fontFamily: string;
   /** Font size in px relative to 1080p height */

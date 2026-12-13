@@ -35,7 +35,7 @@ const ANIMATION_OPTIONS: Array<{id: SubtitleAnimation; label: string}> = [
 ];
 
 const BG_MODES: Array<{id: SubtitleBackgroundMode; label: string}> = [
-  {id: 'none', label: 'Ninguno'},
+  {id: 'none', label: 'Sin fondo'},
   {id: 'box', label: 'Caja'},
   {id: 'pill', label: 'Píldora'},
   {id: 'word-highlight', label: 'Resaltar palabra'},
@@ -203,6 +203,30 @@ export const SubtitleStylePanel: React.FC<SubtitleStylePanelProps> = ({
               />
             </div>
           </div>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-zinc-400">
+              <span>Máximo de filas</span>
+              <span className="font-mono tabular-nums text-zinc-200">
+                {styleConfig.maxLines} {styleConfig.maxLines === 1 ? 'fila' : 'filas'}
+              </span>
+            </div>
+            <div className="grid grid-cols-5 gap-1 p-1 rounded-lg bg-[#090B10] border border-white/[0.06]">
+              {[1, 2, 3, 4, 5].map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  onClick={() => onChange({maxLines: n})}
+                  className={`py-1 rounded-md text-[11px] font-mono font-medium transition-colors cursor-pointer ${
+                    styleConfig.maxLines === n
+                      ? 'bg-white/[0.14] text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {n}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
 
         {/* Typography */}
@@ -214,7 +238,7 @@ export const SubtitleStylePanel: React.FC<SubtitleStylePanelProps> = ({
               value={styleConfig.fontFamily}
               onChange={(e) => onChange({fontFamily: e.target.value})}
               aria-label="Familia tipográfica"
-              className="bg-[#090B10] border border-white/[0.08] rounded-lg px-2.5 py-2 text-xs text-zinc-200 focus:outline-none focus:border-zinc-500"
+              className="bg-[#090B10] border border-white/[0.08] rounded-lg px-2.5 py-2 text-xs text-zinc-200 focus:outline-none focus:border-zinc-500 cursor-pointer"
             >
               {SUBTITLE_FONT_OPTIONS.map((f) => (
                 <option key={f.value} value={f.value}>
@@ -229,7 +253,7 @@ export const SubtitleStylePanel: React.FC<SubtitleStylePanelProps> = ({
                 onChange({fontWeight: e.target.value as SubtitleStyleConfig['fontWeight']})
               }
               aria-label="Grosor de fuente"
-              className="bg-[#090B10] border border-white/[0.08] rounded-lg px-2.5 py-2 text-xs text-zinc-200 focus:outline-none focus:border-zinc-500"
+              className="bg-[#090B10] border border-white/[0.08] rounded-lg px-2.5 py-2 text-xs text-zinc-200 focus:outline-none focus:border-zinc-500 cursor-pointer"
             >
               <option value="400">Regular (400)</option>
               <option value="600">SemiBold (600)</option>
@@ -339,8 +363,8 @@ export const SubtitleStylePanel: React.FC<SubtitleStylePanelProps> = ({
           </div>
 
           {styleConfig.fillMode === 'solid' ? (
-            <div className="flex items-center gap-3">
-              <label className="text-xs text-zinc-400">Color de texto</label>
+            <label className="flex items-center gap-3 cursor-pointer w-fit">
+              <span className="text-xs text-zinc-400">Color de texto</span>
               <input
                 type="color"
                 value={styleConfig.textColor}
@@ -350,11 +374,11 @@ export const SubtitleStylePanel: React.FC<SubtitleStylePanelProps> = ({
               <span className="text-xs font-mono text-zinc-300 uppercase">
                 {styleConfig.textColor}
               </span>
-            </div>
+            </label>
           ) : (
             <div className="space-y-2.5">
               <div className="flex items-center gap-4">
-                <label className="inline-flex items-center gap-2 text-xs text-zinc-300">
+                <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
                   <input
                     type="color"
                     value={styleConfig.gradientColor1}
@@ -363,7 +387,7 @@ export const SubtitleStylePanel: React.FC<SubtitleStylePanelProps> = ({
                   />
                   <span>Inicio</span>
                 </label>
-                <label className="inline-flex items-center gap-2 text-xs text-zinc-300">
+                <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
                   <input
                     type="color"
                     value={styleConfig.gradientColor2}
@@ -558,14 +582,30 @@ export const SubtitleStylePanel: React.FC<SubtitleStylePanelProps> = ({
 
         {/* Highlight / Background Box */}
         <div className="pt-4 border-t border-white/[0.07] space-y-3">
-          <span className="text-xs font-medium text-zinc-200 block">Fondo y resaltado</span>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-zinc-200">Fondo y resaltado</span>
+            <span className="text-[11px] text-zinc-400 font-mono tabular-nums">
+              {styleConfig.backgroundMode === 'none' || styleConfig.backgroundOpacity === 0
+                ? 'Transparente 100%'
+                : `Opacidad ${Math.round(styleConfig.backgroundOpacity * 100)}%`}
+            </span>
+          </div>
 
           <div className="grid grid-cols-2 gap-1.5">
             {BG_MODES.map((m) => (
               <button
                 key={m.id}
                 type="button"
-                onClick={() => onChange({backgroundMode: m.id})}
+                onClick={() => {
+                  if (m.id === 'none') {
+                    onChange({backgroundMode: 'none', backgroundOpacity: 0});
+                  } else {
+                    onChange({
+                      backgroundMode: m.id,
+                      ...(styleConfig.backgroundOpacity === 0 ? {backgroundOpacity: 0.7} : {}),
+                    });
+                  }
+                }}
                 className={`py-1.5 px-2.5 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
                   styleConfig.backgroundMode === m.id
                     ? 'bg-white/[0.12] border-rose-500/70 text-white'
@@ -580,7 +620,7 @@ export const SubtitleStylePanel: React.FC<SubtitleStylePanelProps> = ({
           {styleConfig.backgroundMode !== 'none' && (
             <div className="space-y-2.5">
               <div className="flex items-center justify-between gap-3">
-                <label className="inline-flex items-center gap-2 text-xs text-zinc-300">
+                <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
                   <input
                     type="color"
                     value={styleConfig.backgroundColor}
@@ -592,7 +632,7 @@ export const SubtitleStylePanel: React.FC<SubtitleStylePanelProps> = ({
 
                 {(styleConfig.backgroundMode === 'word-highlight' ||
                   styleConfig.animation === 'karaoke') && (
-                  <label className="inline-flex items-center gap-2 text-xs text-zinc-300">
+                  <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
                     <input
                       type="color"
                       value={styleConfig.highlightColor}
@@ -604,7 +644,7 @@ export const SubtitleStylePanel: React.FC<SubtitleStylePanelProps> = ({
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-3 gap-2">
                 <div>
                   <div className="flex justify-between text-[11px] text-zinc-400 mb-1">
                     <span>Opacidad</span>
@@ -614,11 +654,28 @@ export const SubtitleStylePanel: React.FC<SubtitleStylePanelProps> = ({
                   </div>
                   <input
                     type="range"
-                    min={0.15}
+                    min={0}
                     max={1}
                     step={0.05}
                     value={styleConfig.backgroundOpacity}
                     onChange={(e) => onChange({backgroundOpacity: Number(e.target.value)})}
+                    className="w-full studio-slider"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between text-[11px] text-zinc-400 mb-1">
+                    <span>Relleno</span>
+                    <span className="font-mono tabular-nums">
+                      {styleConfig.backgroundPadding} px
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={4}
+                    max={28}
+                    step={2}
+                    value={styleConfig.backgroundPadding}
+                    onChange={(e) => onChange({backgroundPadding: Number(e.target.value)})}
                     className="w-full studio-slider"
                   />
                 </div>
@@ -650,7 +707,7 @@ export const SubtitleStylePanel: React.FC<SubtitleStylePanelProps> = ({
             <span className="text-xs font-medium text-zinc-200">Animación de entrada</span>
             {(styleConfig.animation === 'karaoke' ||
               styleConfig.backgroundMode === 'word-highlight') && (
-              <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300">
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
                 <span>Color palabra</span>
                 <input
                   type="color"
@@ -669,7 +726,7 @@ export const SubtitleStylePanel: React.FC<SubtitleStylePanelProps> = ({
                 onChange({animation: e.target.value as SubtitleAnimation})
               }
               aria-label="Tipo de animación"
-              className="bg-[#090B10] border border-white/[0.08] rounded-lg px-2.5 py-2 text-xs text-zinc-200 focus:outline-none focus:border-zinc-500"
+              className="bg-[#090B10] border border-white/[0.08] rounded-lg px-2.5 py-2 text-xs text-zinc-200 focus:outline-none focus:border-zinc-500 cursor-pointer"
             >
               {ANIMATION_OPTIONS.map((a) => (
                 <option key={a.id} value={a.id}>

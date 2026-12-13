@@ -55,10 +55,14 @@ export function useSpeechSubtitles(options: {
   language: string;
   micEnabled: boolean;
   recordingState: RecordingState;
+  maxLines?: number;
   getElapsedMs: () => number;
 }) {
-  const {enabled, language, micEnabled, recordingState, getElapsedMs} = options;
+  const {enabled, language, micEnabled, recordingState, maxLines = 2, getElapsedMs} = options;
   const isSupported = Boolean(getSpeechRecognitionCtor());
+  const wordsPerCue = Math.max(4, Math.min(18, Math.round(maxLines * 5)));
+  const wordsPerCueRef = useRef(wordsPerCue);
+  wordsPerCueRef.current = wordsPerCue;
 
   const [isListening, setIsListening] = useState(false);
   const [interimText, setInterimText] = useState('');
@@ -156,7 +160,12 @@ export function useSpeechSubtitles(options: {
             resultStartTimesRef.current.delete(i);
 
             if (recordingState === 'recording') {
-              const newCues = splitTranscriptIntoCues(transcript, startMs, nowMs, 9);
+              const newCues = splitTranscriptIntoCues(
+                transcript,
+                startMs,
+                nowMs,
+                wordsPerCueRef.current
+              );
               if (newCues.length > 0) {
                 const updated = [...cuesRef.current, ...newCues];
                 cuesRef.current = updated;
@@ -233,7 +242,12 @@ export function useSpeechSubtitles(options: {
       const pending = interimText.trim();
       if (pending) {
         const estimatedStart = Math.max(0, finalElapsedMs - Math.max(900, pending.length * 55));
-        const extra = splitTranscriptIntoCues(pending, estimatedStart, finalElapsedMs, 9);
+        const extra = splitTranscriptIntoCues(
+          pending,
+          estimatedStart,
+          finalElapsedMs,
+          wordsPerCueRef.current
+        );
         if (extra.length > 0) {
           const updated = [...cuesRef.current, ...extra];
           cuesRef.current = updated;

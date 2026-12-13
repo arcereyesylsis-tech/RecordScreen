@@ -144,6 +144,7 @@ export default function App() {
     language: subtitleConfig.language,
     micEnabled: audioConfig.micEnabled,
     recordingState,
+    maxLines: subtitleConfig.maxLines,
     getElapsedMs: getCurrentElapsedMs,
   });
 

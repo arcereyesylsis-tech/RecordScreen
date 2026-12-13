@@ -136,7 +136,9 @@ export const StudioStage: React.FC<StudioStageProps> = ({
   const activePreviewText =
     interimTranscript.trim() ||
     lastCueText.trim() ||
-    (recordingState === 'idle' ? 'Vista previa de subtítulos en vivo' : '');
+    (recordingState === 'idle'
+      ? 'Vista previa de subtítulos en vivo mientras hablas en tu vídeo'
+      : '');
 
   useEffect(() => {
     previewStartTimeRef.current = performance.now();
@@ -525,8 +527,7 @@ export const StudioStage: React.FC<StudioStageProps> = ({
       subtitleConfig.enabled &&
       subtitleConfig.showLivePreview &&
       !isEditingCrop &&
-      Boolean(activePreviewText) &&
-      (Boolean(screenStream) || Boolean(cameraStream));
+      Boolean(activePreviewText);
 
     if (!showOverlay) {
       ctx.clearRect(0, 0, subCanvas.width, subCanvas.height);
@@ -558,7 +559,8 @@ export const StudioStage: React.FC<StudioStageProps> = ({
         subCanvas.width,
         subCanvas.height,
         progress,
-        animElapsed
+        animElapsed,
+        'tail'
       );
       rafId = requestAnimationFrame(drawSubPreview);
     };
@@ -569,8 +571,6 @@ export const StudioStage: React.FC<StudioStageProps> = ({
     subtitleConfig,
     isEditingCrop,
     activePreviewText,
-    screenStream,
-    cameraStream,
     canvasDims,
     recordingState,
     interimTranscript,
@@ -646,13 +646,12 @@ export const StudioStage: React.FC<StudioStageProps> = ({
               <canvas ref={canvasRef} className="w-full h-full block" />
               <canvas
                 ref={subtitlePreviewCanvasRef}
-                className="absolute inset-0 w-full h-full pointer-events-none"
+                className="absolute inset-0 z-20 w-full h-full pointer-events-none"
               />
               {subtitleConfig.enabled &&
                 subtitleConfig.showLivePreview &&
                 subtitleConfig.positionPreset === 'custom' &&
-                !isEditingCrop &&
-                (Boolean(screenStream) || Boolean(cameraStream)) && (
+                !isEditingCrop && (
                   <div
                     onPointerDown={(e) => {
                       e.stopPropagation();
@@ -669,7 +668,7 @@ export const StudioStage: React.FC<StudioStageProps> = ({
                       top: `${subtitleConfig.posY * 100}%`,
                     }}
                     title="Arrastra para mover la posición de los subtítulos"
-                    className="absolute -translate-x-1/2 -translate-y-1/2 px-3 py-1 rounded border border-dashed border-rose-400/70 bg-rose-500/10 text-[10px] font-medium text-rose-200 cursor-grab active:cursor-grabbing select-none touch-none"
+                    className="absolute z-30 -translate-x-1/2 -translate-y-1/2 px-3 py-1 rounded border border-dashed border-rose-400/70 bg-rose-500/10 text-[10px] font-medium text-rose-200 cursor-grab active:cursor-grabbing select-none touch-none"
                   >
                     Mover subtítulos
                   </div>
@@ -677,7 +676,7 @@ export const StudioStage: React.FC<StudioStageProps> = ({
 
             {/* Empty / Standby prompt overlay when no screen is shared yet */}
             {!screenStream && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center p-6 pointer-events-none">
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-6 pointer-events-none">
                 <div className="pointer-events-auto max-w-lg text-center space-y-4 bg-[#10131B]/92 backdrop-blur-md border border-white/[0.08] rounded-xl p-6 shadow-xl">
                   <div className="w-11 h-11 rounded-lg bg-white/[0.06] border border-white/[0.08] flex items-center justify-center mx-auto text-zinc-200">
                     <MonitorUp className="w-5 h-5" />

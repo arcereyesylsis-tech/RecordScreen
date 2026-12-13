@@ -31,6 +31,7 @@ export const DEFAULT_SUBTITLE_STYLE: SubtitleStyleConfig = {
   posX: 0.5,
   posY: 0.87,
   maxWidthPct: 82,
+  maxLines: 2,
   textAlign: 'center',
   fontFamily: 'Montserrat',
   fontSize: 48,
@@ -56,9 +57,9 @@ export const DEFAULT_SUBTITLE_STYLE: SubtitleStyleConfig = {
   effect3dDepth: 6,
   effect3dColor: '#be123c',
   effect3dAngle: 135,
-  backgroundMode: 'pill',
+  backgroundMode: 'none',
   backgroundColor: '#090b10',
-  backgroundOpacity: 0.65,
+  backgroundOpacity: 0,
   backgroundPadding: 14,
   backgroundRadius: 12,
   highlightColor: '#f43f5e',
@@ -370,7 +371,8 @@ export function renderSubtitleTextToCanvas(
   canvasWidth: number,
   canvasHeight: number,
   cueProgress = 1,
-  cueElapsedMs = 9999
+  cueElapsedMs = 9999,
+  overflowMode: 'paginate' | 'tail' = 'tail'
 ): void {
   const rawText = text.trim();
   if (!rawText) return;
@@ -422,10 +424,23 @@ export function renderSubtitleTextToCanvas(
   ctx.textAlign = 'left';
 
   const spaceWidth = Math.max(fontSize * 0.28, ctx.measureText(' ').width + letterSpacing);
-  const lines = wrapWordsIntoLines(ctx, visibleWords, maxWidth, spaceWidth, letterSpacing);
-  if (lines.length === 0) {
+  const allWrappedLines = wrapWordsIntoLines(ctx, visibleWords, maxWidth, spaceWidth, letterSpacing);
+  if (allWrappedLines.length === 0) {
     ctx.restore();
     return;
+  }
+
+  const maxLines = Math.max(1, Math.min(6, Math.round(style.maxLines || 2)));
+  let lines = allWrappedLines;
+  if (allWrappedLines.length > maxLines) {
+    if (style.animation === 'typewriter' || overflowMode === 'tail') {
+      lines = allWrappedLines.slice(-maxLines);
+    } else {
+      const totalPages = Math.ceil(allWrappedLines.length / maxLines);
+      const clampedProg = Math.max(0, Math.min(0.9999, cueProgress));
+      const pageIdx = Math.min(totalPages - 1, Math.floor(clampedProg * totalPages));
+      lines = allWrappedLines.slice(pageIdx * maxLines, (pageIdx + 1) * maxLines);
+    }
   }
 
   const blockWidth = Math.max(...lines.map((l) => l.totalWidth));
@@ -497,7 +512,10 @@ export function renderSubtitleTextToCanvas(
   );
 
   // Background rendering
-  if (style.backgroundMode === 'box' || style.backgroundMode === 'pill') {
+  if (
+    (style.backgroundMode === 'box' || style.backgroundMode === 'pill') &&
+    style.backgroundOpacity > 0.005
+  ) {
     const radius =
       style.backgroundMode === 'pill'
         ? Math.min(999, Math.max(style.backgroundRadius * scale, blockHeight / 2 + pad))
@@ -514,7 +532,7 @@ export function renderSubtitleTextToCanvas(
     );
     ctx.fill();
     ctx.restore();
-  } else if (style.backgroundMode === 'word-highlight') {
+  } else if (style.backgroundMode === 'word-highlight' && style.backgroundOpacity > 0.005) {
     // Soft backdrop under the full block plus highlighted active word pill
     ctx.save();
     ctx.fillStyle = hexToRgba(style.backgroundColor, style.backgroundOpacity * 0.75);
@@ -662,7 +680,16 @@ export function renderSubtitleAtTime(
   const duration = Math.max(150, cue.endMs - cue.startMs);
   const elapsed = Math.max(0, currentTimeMs - cue.startMs);
   const progress = Math.max(0, Math.min(1, elapsed / duration));
-  renderSubtitleTextToCanvas(ctx, cue.text, style, canvasWidth, canvasHeight, progress, elapsed);
+  renderSubtitleTextToCanvas(
+    ctx,
+    cue.text,
+    style,
+    canvasWidth,
+    canvasHeight,
+    progress,
+    elapsed,
+    'paginate'
+  );
 }
 
 export function splitTranscriptIntoCues(
