@@ -1,16 +1,49 @@
 import {FFmpeg} from '@ffmpeg/ffmpeg';
 import {fetchFile, toBlobURL} from '@ffmpeg/util';
+import {
+  ALL_FORMATS,
+  BlobSource,
+  BufferTarget,
+  Conversion,
+  ConversionCanceledError,
+  type ConversionVideoOptions,
+  Input,
+  MkvOutputFormat,
+  MovOutputFormat,
+  Mp4OutputFormat,
+  Output,
+  type OutputFormat,
+  Quality,
+  WebMOutputFormat,
+} from 'mediabunny';
 import type {ExportFormat, ExportQuality, ExportScale, RecordingItem} from '../types/studio';
-import {renderSubtitleAtTime} from './subtitleRenderer';
+import {getActiveSubtitleCue, renderSubtitleAtTime} from './subtitleRenderer';
 
 let ffmpegInstance: FFmpeg | null = null;
 let ffmpegLoadPromise: Promise<FFmpeg> | null = null;
+let activeAbortHook: (() => void) | null = null;
 
 export function isFFmpegLoaded(): boolean {
   return Boolean(ffmpegInstance && ffmpegInstance.loaded);
 }
 
+export function supportsFastWebCodecs(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof VideoEncoder !== 'undefined' &&
+    typeof VideoDecoder !== 'undefined'
+  );
+}
+
 export function cancelActiveExport(): void {
+  if (activeAbortHook) {
+    try {
+      activeAbortHook();
+    } catch {
+      // ignore
+    }
+    activeAbortHook = null;
+  }
   if (ffmpegInstance) {
     try {
       ffmpegInstance.terminate();
@@ -100,6 +133,27 @@ function getScaleFilter(scale: ExportScale): string {
   }
 }
 
+function getScaledDimensions(
+  srcW: number,
+  srcH: number,
+  scale: ExportScale
+): {width: number; height: number} {
+  const safeW = Math.max(2, Math.round(srcW / 2) * 2);
+  const safeH = Math.max(2, Math.round(srcH / 2) * 2);
+  if (scale === 'original') {
+    return {width: safeW, height: safeH};
+  }
+  const maxH = scale === '1080p' ? 1080 : scale === '720p' ? 720 : 480;
+  if (safeH <= maxH) {
+    return {width: safeW, height: safeH};
+  }
+  const ratio = maxH / safeH;
+  return {
+    width: Math.max(2, Math.round((safeW * ratio) / 2) * 2),
+    height: maxH,
+  };
+}
+
 export function getNativeFormat(mimeType: string): ExportFormat {
   return mimeType.toLowerCase().includes('mp4') ? 'mp4' : 'webm';
 }
@@ -133,18 +187,70 @@ export function estimateConversionTime(
   quality: ExportQuality,
   scale: ExportScale,
   includeSubtitles = false
-): {required: boolean; isRemuxOnly: boolean; hasSubtitlesBurn: boolean; text: string} {
+): {
+  required: boolean;
+  isRemuxOnly: boolean;
+  hasSubtitlesBurn: boolean;
+  usesFastWebCodecs: boolean;
+  text: string;
+} {
   const hasSubs = includeSubtitles && recording.subtitles.length > 0;
   if (!needsTranscoding(recording, format, quality, scale, hasSubs)) {
-    return {required: false, isRemuxOnly: false, hasSubtitlesBurn: false, text: 'Inmediata (0 s)'};
+    return {
+      required: false,
+      isRemuxOnly: false,
+      hasSubtitlesBurn: false,
+      usesFastWebCodecs: false,
+      text: 'Inmediata (0 s)',
+    };
   }
 
   const durationSec = Math.max(2, recording.durationMs / 1000);
   const nativeFmt = getNativeFormat(recording.mimeType);
+  const fastWebCodecs = supportsFastWebCodecs() && format !== 'gif';
+
+  // Fast hardware-accelerated WebCodecs path (no 1x playback wait, no 32MB FFmpeg download)
+  if (fastWebCodecs) {
+    if (format === 'mkv' && scale === 'original' && !hasSubs) {
+      return {
+        required: true,
+        isRemuxOnly: true,
+        hasSubtitlesBurn: false,
+        usesFastWebCodecs: true,
+        text: formatApproxRange(1, 3),
+      };
+    }
+
+    const pixels = recording.width * recording.height;
+    const resFactor =
+      scale === '480p'
+        ? 0.45
+        : scale === '720p'
+        ? 0.65
+        : pixels > 1920 * 1080
+        ? 1.35
+        : pixels >= 1280 * 720
+        ? 1.0
+        : 0.7;
+
+    const qualityFactor = quality === 'compact' ? 0.75 : quality === 'medium' ? 0.9 : 1.0;
+    const speedRange = hasSubs ? [0.14, 0.34] : [0.1, 0.25];
+    const minSec = Math.max(1.5, durationSec * speedRange[0] * resFactor * qualityFactor);
+    const maxSec = Math.max(3, durationSec * speedRange[1] * resFactor * qualityFactor + 1.5);
+
+    return {
+      required: true,
+      isRemuxOnly: false,
+      hasSubtitlesBurn: hasSubs,
+      usesFastWebCodecs: true,
+      text: formatApproxRange(minSec, maxSec),
+    };
+  }
+
+  // Fallback FFmpeg WASM / MediaRecorder path (GIF or browsers without WebCodecs)
   const burnedMime = hasSubs ? getPreferredBurnMimeType(recording.hasAudio) : '';
   const intermediateFmt: ExportFormat = hasSubs ? getNativeFormat(burnedMime || 'video/webm') : nativeFmt;
-  const needsFfmpeg =
-    !(scale === 'original' && quality === 'high' && format === intermediateFmt);
+  const needsFfmpeg = !(scale === 'original' && quality === 'high' && format === intermediateFmt);
 
   const burnMin = hasSubs ? durationSec : 0;
   const burnMax = hasSubs ? durationSec + 2 : 0;
@@ -154,6 +260,7 @@ export function estimateConversionTime(
       required: true,
       isRemuxOnly: false,
       hasSubtitlesBurn: true,
+      usesFastWebCodecs: false,
       text: formatApproxRange(burnMin, burnMax),
     };
   }
@@ -164,6 +271,7 @@ export function estimateConversionTime(
       required: true,
       isRemuxOnly: !hasSubs,
       hasSubtitlesBurn: hasSubs,
+      usesFastWebCodecs: false,
       text: formatApproxRange(burnMin + 2 + engineStartup, burnMax + 5 + engineStartup),
     };
   }
@@ -181,12 +289,7 @@ export function estimateConversionTime(
       : 0.7;
 
   const codecSpeed =
-    format === 'gif'
-      ? [0.7, 1.3]
-      : format === 'webm'
-      ? [1.5, 2.8]
-      : [2.0, 3.6]; // mp4 / mov libx264 in single-thread WASM
-
+    format === 'gif' ? [0.7, 1.3] : format === 'webm' ? [1.5, 2.8] : [2.0, 3.6];
   const qualityFactor = quality === 'compact' ? 0.75 : quality === 'medium' ? 0.9 : 1.0;
 
   const minSec = burnMin + durationSec * codecSpeed[0] * resFactor * qualityFactor + engineStartup;
@@ -196,8 +299,186 @@ export function estimateConversionTime(
     required: true,
     isRemuxOnly: false,
     hasSubtitlesBurn: hasSubs,
+    usesFastWebCodecs: false,
     text: formatApproxRange(minSec, maxSec),
   };
+}
+
+async function ensureSubtitleFontLoaded(recording: RecordingItem): Promise<void> {
+  try {
+    const s = recording.subtitleStyle;
+    await document.fonts.load(
+      `${s.italic ? 'italic ' : ''}${s.fontWeight} 48px "${s.fontFamily}"`
+    );
+    await document.fonts.ready;
+  } catch {
+    // ignore font load errors
+  }
+}
+
+async function exportWithMediabunny(
+  recording: RecordingItem,
+  options: ExportOptions
+): Promise<ExportResult> {
+  const {format, quality, scale, includeSubtitles = false, signal, onProgress, onStatus} = options;
+  if (signal?.aborted) {
+    throw new DOMException('Exportación cancelada', 'AbortError');
+  }
+
+  const shouldBurnSubs = includeSubtitles && recording.subtitles.length > 0;
+  if (shouldBurnSubs) {
+    onStatus?.('Cargando tipografías y preparando renderizado acelerado...');
+    await ensureSubtitleFontLoaded(recording);
+  } else {
+    onStatus?.(`Convirtiendo a ${format.toUpperCase()} con WebCodecs...`);
+  }
+  onProgress?.(3);
+
+  const input = new Input({
+    formats: ALL_FORMATS,
+    source: new BlobSource(recording.blob),
+  });
+
+  try {
+    const target = new BufferTarget();
+    let outputFormat: OutputFormat;
+    if (format === 'mp4') {
+      outputFormat = new Mp4OutputFormat({fastStart: 'in-memory'});
+    } else if (format === 'mov') {
+      outputFormat = new MovOutputFormat({fastStart: 'in-memory'});
+    } else if (format === 'mkv') {
+      outputFormat = new MkvOutputFormat();
+    } else {
+      outputFormat = new WebMOutputFormat();
+    }
+
+    const output = new Output({
+      format: outputFormat,
+      target,
+    });
+
+    const qualityLevel = quality === 'high' ? 'high' : quality === 'medium' ? 'medium' : 'low';
+    const qualityObj = new Quality(qualityLevel);
+    const scaled = getScaledDimensions(recording.width, recording.height, scale);
+
+    let canvas: HTMLCanvasElement | null = null;
+    let ctx: CanvasRenderingContext2D | null = null;
+
+    const videoOptions: ConversionVideoOptions = {
+      quality: qualityObj,
+      hardwareAcceleration: 'no-preference',
+      ...(format === 'mp4' || format === 'mov' ? {codec: 'avc'} : {}),
+      ...(scale !== 'original'
+        ? {width: scaled.width, height: scaled.height, fit: 'fill'}
+        : {}),
+      ...(shouldBurnSubs
+        ? {
+            ...(scale !== 'original'
+              ? {processedWidth: scaled.width, processedHeight: scaled.height}
+              : {}),
+            process: (sample) => {
+              const ms = Math.max(0, sample.timestamp * 1000);
+              // Zero-copy fast path for frames without active subtitles
+              if (!getActiveSubtitleCue(recording.subtitles, ms)) {
+                return sample;
+              }
+              const w = Math.max(2, Math.round(sample.displayWidth / 2) * 2);
+              const h = Math.max(2, Math.round(sample.displayHeight / 2) * 2);
+              if (!canvas || !ctx) {
+                canvas = document.createElement('canvas');
+                ctx = canvas.getContext('2d');
+              }
+              if (!ctx || !canvas) {
+                return sample;
+              }
+              if (canvas.width !== w || canvas.height !== h) {
+                canvas.width = w;
+                canvas.height = h;
+              }
+              ctx.clearRect(0, 0, w, h);
+              sample.draw(ctx, 0, 0, w, h);
+              renderSubtitleAtTime(
+                ctx,
+                recording.subtitles,
+                recording.subtitleStyle,
+                ms,
+                w,
+                h
+              );
+              return canvas;
+            },
+          }
+        : {}),
+    };
+
+    const conversion = await Conversion.init({
+      input,
+      output,
+      video: videoOptions,
+      showWarnings: false,
+    });
+
+    const audioUnexpectedlyDiscarded =
+      recording.hasAudio &&
+      conversion.discardedTracks.some(
+        (d) => d.track.type === 'audio' && d.reason !== 'discarded_by_user'
+      );
+
+    if (!conversion.isValid || audioUnexpectedlyDiscarded) {
+      await conversion.cancel().catch(() => {});
+      throw new Error('WEBCODECS_FALLBACK');
+    }
+
+    onStatus?.(
+      shouldBurnSubs
+        ? `Incrustando subtítulos en ${format.toUpperCase()} (acelerado)...`
+        : `Codificando en ${format.toUpperCase()}...`
+    );
+
+    conversion.onProgress = (progress) => {
+      const pct = Math.max(4, Math.min(99, Math.round(4 + progress * 95)));
+      onProgress?.(pct);
+    };
+
+    const handleAbort = () => {
+      void conversion.cancel();
+    };
+    activeAbortHook = handleAbort;
+    signal?.addEventListener('abort', handleAbort);
+
+    try {
+      await conversion.execute();
+    } catch (err) {
+      if (err instanceof ConversionCanceledError || signal?.aborted) {
+        throw new DOMException('Exportación cancelada', 'AbortError');
+      }
+      throw err;
+    } finally {
+      activeAbortHook = null;
+      signal?.removeEventListener('abort', handleAbort);
+    }
+
+    const buffer = target.buffer;
+    if (!buffer) {
+      throw new Error('No se generó el archivo multimedia de salida.');
+    }
+
+    const mimeType = MIME_MAP[format];
+    const baseName = sanitizeBaseName(recording.name);
+    const filename = `${baseName}.${format}`;
+    const blob = new Blob([buffer], {type: mimeType});
+    const url = URL.createObjectURL(blob);
+    onProgress?.(100);
+
+    return {
+      blob,
+      url,
+      filename,
+      mimeType,
+    };
+  } finally {
+    input.dispose();
+  }
 }
 
 function getPreferredBurnMimeType(hasAudio: boolean): string {
@@ -223,11 +504,7 @@ async function burnSubtitlesIntoVideo(
   }
 
   onStatus?.('Cargando fuentes e incrustando subtítulos...');
-  try {
-    await document.fonts.ready;
-  } catch {
-    // ignore font ready timeout
-  }
+  await ensureSubtitleFontLoaded(recording);
 
   const video = document.createElement('video');
   video.src = recording.url;
@@ -254,9 +531,10 @@ async function burnSubtitlesIntoVideo(
 
   const width = Math.max(2, Math.round((video.videoWidth || recording.width) / 2) * 2);
   const height = Math.max(2, Math.round((video.videoHeight || recording.height) / 2) * 2);
-  const durationSec = Number.isFinite(video.duration) && video.duration > 0
-    ? video.duration
-    : Math.max(1, recording.durationMs / 1000);
+  const durationSec =
+    Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration
+      : Math.max(1, recording.durationMs / 1000);
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -400,7 +678,11 @@ async function burnSubtitlesIntoVideo(
       })
       .catch((err) => {
         cleanup();
-        reject(err instanceof Error ? err : new Error('No se pudo reproducir el vídeo para exportar.'));
+        reject(
+          err instanceof Error
+            ? err
+            : new Error('No se pudo reproducir el vídeo para exportar.')
+        );
       });
   });
 }
@@ -424,16 +706,9 @@ export async function exportRecording(
 
   const shouldBurnSubs = includeSubtitles && recording.subtitles.length > 0;
   const nativeFmt = getNativeFormat(recording.mimeType);
-  const predictedBurnFmt: ExportFormat = shouldBurnSubs
-    ? getNativeFormat(getPreferredBurnMimeType(recording.hasAudio) || 'video/webm')
-    : nativeFmt;
-  const predictedNeedsFfmpeg = !(
-    scale === 'original' &&
-    quality === 'high' &&
-    format === predictedBurnFmt
-  );
 
-  if (!shouldBurnSubs && !predictedNeedsFfmpeg) {
+  // Instant 0s export when exporting original file without subtitle burn-in
+  if (!shouldBurnSubs && scale === 'original' && quality === 'high' && format === nativeFmt) {
     onStatus?.('Preparando archivo original...');
     onProgress?.(100);
     const url = URL.createObjectURL(recording.blob);
@@ -444,6 +719,30 @@ export async function exportRecording(
       mimeType,
     };
   }
+
+  // Fast WebCodecs pipeline (Mediabunny) for WebM / MP4 / MOV / MKV
+  if (supportsFastWebCodecs() && format !== 'gif') {
+    try {
+      return await exportWithMediabunny(recording, options);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      if (signal?.aborted) {
+        throw new DOMException('Exportación cancelada', 'AbortError');
+      }
+      // Fall through to MediaRecorder + FFmpeg fallback if browser lacks a WebCodecs codec
+    }
+  }
+
+  const predictedBurnFmt: ExportFormat = shouldBurnSubs
+    ? getNativeFormat(getPreferredBurnMimeType(recording.hasAudio) || 'video/webm')
+    : nativeFmt;
+  const predictedNeedsFfmpeg = !(
+    scale === 'original' &&
+    quality === 'high' &&
+    format === predictedBurnFmt
+  );
 
   let sourceBlob = recording.blob;
   let sourceMime = recording.mimeType;
@@ -607,7 +906,8 @@ export async function exportRecording(
         ];
       }
     } else if (format === 'gif') {
-      const gifWidth = scale === '480p' ? 480 : scale === '720p' ? 720 : scale === '1080p' ? 960 : 640;
+      const gifWidth =
+        scale === '480p' ? 480 : scale === '720p' ? 720 : scale === '1080p' ? 960 : 640;
       const gifFps = quality === 'high' ? 15 : quality === 'medium' ? 12 : 8;
       args = [
         '-i',
@@ -627,7 +927,10 @@ export async function exportRecording(
 
     onStatus?.('Finalizando archivo...');
     const fileData = await ffmpeg.readFile(outputName);
-    const bytes = fileData instanceof Uint8Array ? new Uint8Array(fileData) : new TextEncoder().encode(fileData);
+    const bytes =
+      fileData instanceof Uint8Array
+        ? new Uint8Array(fileData)
+        : new TextEncoder().encode(fileData);
     const outBlob = new Blob([bytes], {type: mimeType});
     const outUrl = URL.createObjectURL(outBlob);
     onProgress?.(100);

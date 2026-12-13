@@ -22,7 +22,7 @@ import type {
   SubtitleStyleConfig,
 } from '../types/studio';
 import {formatBytes, formatDuration, formatTimestamp} from '../utils/formatters';
-import {renderSubtitleAtTime} from '../utils/subtitleRenderer';
+import {cuesToSrt, renderSubtitleAtTime} from '../utils/subtitleRenderer';
 import {
   cancelActiveExport,
   estimateConversionTime,
@@ -227,6 +227,7 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
         required: false,
         isRemuxOnly: false,
         hasSubtitlesBurn: false,
+        usesFastWebCodecs: false,
         text: 'Inmediata (0 s)',
       };
 
@@ -240,6 +241,15 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
     if (!vid) return;
     vid.currentTime = Math.max(0, ms / 1000);
     setPlayheadMs(ms);
+  };
+
+  const handleDownloadSrt = () => {
+    if (!selected || selected.subtitles.length === 0) return;
+    const srt = cuesToSrt(selected.subtitles);
+    const blob = new Blob([srt], {type: 'text/plain;charset=utf-8'});
+    const url = URL.createObjectURL(blob);
+    triggerBlobDownload(url, `${selected.name.trim().replace(/\s+/g, '-').toLowerCase() || 'subtitulos'}.srt`);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleExport = async () => {
@@ -503,25 +513,36 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
                       </div>
                       <p className="text-[11px] text-zinc-400">
                         {selected.subtitles.length > 0
-                          ? `Tienes ${selected.subtitles.length} subtítulos configurados. Solo se graban en el vídeo al exportar.`
+                          ? effectiveIncludeSubs
+                            ? `Se incrustarán ${selected.subtitles.length} subtítulos con aceleración WebCodecs directamente en el vídeo.`
+                            : 'Exportación sin subtítulos incrustados (descarga en 0 s en formato original).'
                           : 'Este clip no tiene subtítulos todavía. Puedes añadirlos en la pestaña «Editar subtítulos».'}
                       </p>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       {selected.subtitles.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setIncludeSubtitles((v) => !v)}
-                          disabled={isExporting}
-                          className={`px-3 py-1.5 rounded-md text-xs font-medium border transition-colors cursor-pointer disabled:opacity-50 ${
-                            includeSubtitles
-                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                              : 'bg-white/[0.05] text-zinc-300 border-white/[0.08]'
-                          }`}
-                        >
-                          {includeSubtitles ? 'Incluir subtítulos' : 'Sin subtítulos'}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setIncludeSubtitles((v) => !v)}
+                            disabled={isExporting}
+                            className={`px-3 py-1.5 rounded-md text-xs font-medium border transition-colors cursor-pointer disabled:opacity-50 ${
+                              includeSubtitles
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                : 'bg-white/[0.05] text-zinc-300 border-white/[0.08]'
+                            }`}
+                          >
+                            {includeSubtitles ? 'Incluir subtítulos' : 'Sin subtítulos (0 s)'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleDownloadSrt}
+                            className="px-3 py-1.5 rounded-md text-xs font-medium bg-white/[0.06] hover:bg-white/[0.11] text-zinc-200 border border-white/[0.08] transition-colors cursor-pointer"
+                          >
+                            Descargar .SRT
+                          </button>
+                        </>
                       )}
                       <button
                         type="button"
@@ -651,13 +672,17 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
                         <div className="space-y-1">
                           <p className="font-medium">
                             {conversionEstimate.hasSubtitlesBurn
-                              ? 'Se renderizarán los subtítulos con tus efectos directamente sobre el vídeo.'
+                              ? conversionEstimate.usesFastWebCodecs
+                                ? 'Incrustación acelerada por hardware (WebCodecs) en curso al exportar.'
+                                : 'Se renderizarán los subtítulos con tus efectos directamente sobre el vídeo.'
                               : conversionEstimate.isRemuxOnly
                               ? 'Este formato reempaquetará la grabación en tu navegador.'
+                              : conversionEstimate.usesFastWebCodecs
+                              ? 'Conversión rápida por hardware (WebCodecs) en tu navegador.'
                               : 'Este formato o ajuste requiere convertir el vídeo localmente en tu navegador.'}
                           </p>
                           <p className="text-amber-200/80 leading-relaxed">
-                            Todo ocurre en esta pestaña sin subir archivos.{' '}
+                            Todo se procesa en tu equipo sin subir archivos.{' '}
                             {(format !== nativeFormat || scale !== 'original' || quality !== 'high') && (
                               <button
                                 type="button"
@@ -677,7 +702,7 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
                                 onClick={() => setIncludeSubtitles(false)}
                                 className="underline text-amber-100 hover:text-white font-medium cursor-pointer"
                               >
-                                Exportar sin subtítulos (0 s)
+                                Descargar limpio (0 s)
                               </button>
                             )}
                           </p>
